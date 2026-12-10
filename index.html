@@ -3234,6 +3234,76 @@
       return { raw, norm, display: '@' + norm };
     }
 
+    // Local browser session backup. Keeps only profile identity/display data;
+    // passwords and device access codes are never copied into this record.
+    const DINO_LOCAL_SESSION_KEY = 'dino_local_session_v1';
+
+    function saveLocalBrowserSession(name, tag, avatar) {
+      const cleanTag = formatDisplayTag(tag);
+      if (!name || !cleanTag || normalizeTag(cleanTag) === 'user') return false;
+
+      const snapshot = {
+        name: String(name),
+        tag: cleanTag,
+        avatar: String(avatar || '🦖'),
+        bio: localStorage.getItem('app_bio') || 'В сети',
+        savedAt: Date.now()
+      };
+
+      try {
+        // Keep the original keys for compatibility with existing app features.
+        localStorage.setItem('app_username', snapshot.name);
+        localStorage.setItem('app_usertag', snapshot.tag);
+        localStorage.setItem('app_avatar', snapshot.avatar);
+        localStorage.setItem(DINO_LOCAL_SESSION_KEY, JSON.stringify(snapshot));
+        return true;
+      } catch (error) {
+        console.warn('Не удалось сохранить локальную сессию:', error);
+        return false;
+      }
+    }
+
+    function readLocalBrowserSession() {
+      // Prefer the original keys so existing installations keep their current data.
+      const oldName = localStorage.getItem('app_username');
+      const oldTag = localStorage.getItem('app_usertag');
+      const oldAvatar = localStorage.getItem('app_avatar') || '🦖';
+
+      if (oldName && oldTag && normalizeTag(oldTag) !== 'user') {
+        return {
+          name: oldName,
+          tag: formatDisplayTag(oldTag),
+          avatar: oldAvatar
+        };
+      }
+
+      // Recover identity if one of the legacy keys was accidentally lost.
+      try {
+        const raw = localStorage.getItem(DINO_LOCAL_SESSION_KEY);
+        if (!raw) return null;
+        const saved = JSON.parse(raw);
+        if (!saved || !saved.name || !saved.tag || normalizeTag(saved.tag) === 'user') return null;
+
+        const session = {
+          name: String(saved.name),
+          tag: formatDisplayTag(saved.tag),
+          avatar: String(saved.avatar || '🦖')
+        };
+
+        // Restore the legacy keys expected by the rest of Dino Messenger.
+        localStorage.setItem('app_username', session.name);
+        localStorage.setItem('app_usertag', session.tag);
+        localStorage.setItem('app_avatar', session.avatar);
+        if (saved.bio && !localStorage.getItem('app_bio')) {
+          localStorage.setItem('app_bio', String(saved.bio));
+        }
+        return session;
+      } catch (error) {
+        console.warn('Не удалось восстановить локальную сессию:', error);
+        return null;
+      }
+    }
+
     function normalizeMessagePayload(baseObj) {
       const cleanReply = baseObj.replyTo
         ? {
@@ -5655,9 +5725,7 @@
       const norm = normalizeTag(formattedTag);
       const bio = localStorage.getItem('app_bio') || 'В сети';
       selectedAvatarEmoji = avatar || '🦖';
-      localStorage.setItem('app_username', name);
-      localStorage.setItem('app_usertag', formattedTag);
-      localStorage.setItem('app_avatar', selectedAvatarEmoji);
+      saveLocalBrowserSession(name, formattedTag, selectedAvatarEmoji);
       localStorage.setItem('app_bio', bio);
       if (deviceCode) {
         localStorage.setItem(`dino_dev_code_${norm}`, deviceCode);
@@ -5692,16 +5760,27 @@
       syncCrystalCounters();
       syncAdminVisibility();
       updateSoundButtonLabel();
-      const savedUser = localStorage.getItem('app_username');
-      const savedTag = localStorage.getItem('app_usertag');
-      const savedAvatar = localStorage.getItem('app_avatar') || '🦖';
-      if (savedUser && savedTag) {
-        const cleanTag = formatDisplayTag(savedTag);
-        if (cleanTag && normalizeTag(cleanTag) !== 'user') {
-          localStorage.setItem('app_usertag', cleanTag);
-          await enterMainApp(savedUser, cleanTag, savedAvatar);
+
+      const savedSession = readLocalBrowserSession();
+      if (savedSession) {
+        try {
+          // Restore the same browser session using the existing localStorage identity.
+          // Firebase remains responsible for shared accounts/messages; localStorage is
+          // not cleared if the network is temporarily unavailable.
+          await enterMainApp(savedSession.name, savedSession.tag, savedSession.avatar);
+          return;
+        } catch (error) {
+          console.error('Ошибка восстановления Dino Messenger:', error);
+          showScreen(document.getElementById('auth-screen'));
+          window.switchAuthMode('login');
+          const tagInput = document.getElementById('user-tag');
+          if (tagInput) tagInput.value = savedSession.tag;
+          alert('Не удалось подключиться к данным Dino Messenger. Ваши данные localStorage сохранены. Проверьте интернет и обновите страницу.');
+          return;
         }
       }
+
+      window.switchAuthMode('login');
     });
 
     document.getElementById('back-from-crystals').addEventListener('click', () => {
@@ -6065,6 +6144,7 @@
         localStorage.removeItem('app_usertag');
         localStorage.removeItem('app_avatar');
         localStorage.removeItem('app_bio');
+        localStorage.removeItem(DINO_LOCAL_SESSION_KEY);
         localStorage.removeItem('dino_channel_owner');
         currentChatPeer = null;
         currentGroup = null;
